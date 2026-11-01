@@ -32,6 +32,11 @@ DETAIL_URL_TPL = (
     "/workOrder-etl/feign/getFmWorkOrderDetail/{etl_code}"
 )
 
+# ── 人员定位查询 API（按手机号查姓名/staffId） ──────────
+STAFF_LOCATION_URL = (
+    "https://gw.4009515151.com/hulk/location/api/last/position/phone"
+)
+
 # ── 指派人员列表 API ────────────────────────────────────
 ASSIGNEE_LIST_URL = (
     "https://heimdallr.onewo.com/api/task/courier/admin/task"

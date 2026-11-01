@@ -1,5 +1,7 @@
 """第二层：部门人员选择与管理（含 CRUD）"""
 
+import threading
+
 from textual.app import ComposeResult
 from textual.screen import ModalScreen
 from textual.widgets import Header, Footer, Static, DataTable, Input
@@ -8,6 +10,7 @@ from textual.binding import Binding
 from rich.text import Text
 
 from lib.config_manager import write_assign_config
+from lib.auto_assigner import lookup_staff_by_phone
 
 
 class PersonEditScreen(ModalScreen):
@@ -86,6 +89,8 @@ class PersonEditScreen(ModalScreen):
         self._row_keys: list = []
         self._editing_index: int | None = None  # None = 新增, int = 编辑索引
         self._copy_data: dict | None = None
+        self._manual_mode = False  # 接口查不到手机号 → 姓名/ID 改为手动输入
+        self._looking_up = False  # 后台查询进行中，避免重复提交
 
     # ── 人员收集 ─────────────────────────────────
     def _collect_persons(self) -> None:
@@ -225,22 +230,74 @@ class PersonEditScreen(ModalScreen):
             mobile_input.value = data.get("mobile", "")
             userid_input.value = data.get("userId", "")
 
-        # 新增或复制时姓名可编辑；修改时只改手机和 userId
-        if index is not None and copy_data is None:
+        self._manual_mode = False
+        # 新增/复制：只需手机号，姓名和 userId 由接口带出；修改：姓名只读
+        is_edit = index is not None and copy_data is None
+        if is_edit:
             name_input.read_only = True
+            userid_input.read_only = False
+            self.set_focus(name_input)
         else:
-            name_input.read_only = False
-
-        self.set_focus(name_input)
+            name_input.read_only = True
+            userid_input.read_only = True
+            self.set_focus(mobile_input)
 
     def _hide_form(self) -> None:
         form = self.query_one("#pe-form")
         form.styles.display = "none"
         self._editing_index = None
         self._copy_data = None
+        self._manual_mode = False
+        self._looking_up = False
         self.set_focus(self.query_one("#pe-table"))
 
     def _save_form(self) -> None:
+        is_edit = self._editing_index is not None and self._copy_data is None
+
+        # 新增/复制：只输手机号 → 后台查人，界面不阻塞
+        if not is_edit and not self._manual_mode:
+            if self._looking_up:
+                self.notify("查询中，请稍候…", severity="warning")
+                return
+            phone = self.query_one("#pe-input-mobile", Input).value.strip()
+            if not phone:
+                self.notify("请先输入手机号", severity="warning")
+                return
+            self._looking_up = True
+            self.notify(f"正在查询 {phone} …", severity="information")
+            threading.Thread(target=self._lookup_worker, args=(phone,), daemon=True).start()
+            return
+
+        self._persist(is_edit)
+
+    # ── 按手机号后台查人 ─────────────────────────
+    def _lookup_worker(self, phone: str) -> None:
+        staff = lookup_staff_by_phone(phone)
+        self.app.call_from_thread(self._on_lookup_done, phone, staff)
+
+    def _on_lookup_done(self, phone: str, staff: dict | None) -> None:
+        self._looking_up = False
+        # 查询期间用户可能已取消、离开界面或改了号码
+        if not self.is_mounted or self.query_one("#pe-form").styles.display != "block":
+            return
+        if self.query_one("#pe-input-mobile", Input).value.strip() != phone:
+            return
+
+        if not staff or not staff["userId"]:
+            self._manual_mode = True
+            name_input = self.query_one("#pe-input-name", Input)
+            self.query_one("#pe-input-userid", Input).read_only = False
+            name_input.read_only = False
+            self.set_focus(name_input)
+            self.notify("未查到该手机号，请手动填写姓名和用户 ID", severity="warning")
+            return
+
+        self.query_one("#pe-input-mobile", Input).value = staff["mobile"]
+        self.query_one("#pe-input-name", Input).value = staff["name"]
+        self.query_one("#pe-input-userid", Input).value = staff["userId"]
+        self._persist(False)
+
+    def _persist(self, is_edit: bool) -> None:
         name = self.query_one("#pe-input-name", Input).value.strip()
         mobile = self.query_one("#pe-input-mobile", Input).value.strip()
         userid = self.query_one("#pe-input-userid", Input).value.strip()
@@ -248,7 +305,7 @@ class PersonEditScreen(ModalScreen):
             self.notify("姓名不能为空", severity="warning")
             return
 
-        if self._editing_index is not None and self._copy_data is None:
+        if is_edit:
             # 修改：更新该人在岗位接单人和部门级备份中的信息
             old_name = self._persons[self._editing_index]["name"]
             assignees = self._dept_cfg.setdefault("assignees", {})

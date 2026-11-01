@@ -33,6 +33,29 @@ def _get_headers() -> dict:
     return headers
 
 
+def lookup_staff_by_phone(phone_no: str) -> dict | None:
+    """按手机号查询人员，返回 {"name", "mobile", "userId"}；查不到返回 None"""
+    try:
+        resp = requests.get(
+            lib_api.STAFF_LOCATION_URL,
+            params={"phoneNo": phone_no},
+            verify=False,
+            timeout=5,
+        )
+        data = resp.json()
+        result = data.get("result") or {}
+        if data.get("code") == 200 and result.get("employeeName"):
+            return {
+                "name": result["employeeName"],
+                "mobile": result.get("phoneNo") or phone_no,
+                "userId": str(result.get("staffId") or ""),
+            }
+        logger.warning(f"[人员查询] 手机号 {phone_no} 未查到: {data.get('message')}")
+    except Exception as e:
+        logger.error(f"[人员查询] 手机号 {phone_no} 查询异常: {e}")
+    return None
+
+
 def _fetch_detail(workorder_no: str, etl_code: str) -> dict | None:
     """查询工单详情，返回详情 data 或 None"""
     url = lib_api.DETAIL_URL_TPL.format(etl_code=etl_code)
