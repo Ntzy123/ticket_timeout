@@ -86,7 +86,9 @@ backups = [
   { name = "龙啟江", mobile = "17886268577", userId = "2281669" },
   { name = "令狐康", mobile = "15186680567", userId = "2388941" },
   { name = "马绍平", mobile = "15685056557", userId = "2154401" },
-  { name = "刘富贵", mobile = "13152620768", userId = "2587790" }
+  { name = "刘富贵", mobile = "13152620768", userId = "2587790" },
+  { name = "梁锦华", mobile = "18108504318", userId = "2660349" },
+  { name = "陈亮", mobile = "13984060637", userId = "2263044" }
 ]
 
 ["安防".assignees."11号地"]
