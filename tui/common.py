@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import tomllib
+import unicodedata
 from datetime import datetime
 
 from lib.init_app import BASE_DIR
@@ -108,6 +109,39 @@ def truncate(text: str, max_len: int = 60) -> str:
     if len(text) <= max_len:
         return text
     return text[:max_len - 3] + "..."
+
+
+def display_width(text: str) -> int:
+    """计算字符串在终端中的显示宽度（中文/全角字符按 2 列计）"""
+    width = 0
+    for ch in text:
+        if unicodedata.combining(ch):
+            continue
+        width += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return width
+
+
+def truncate_display(text: str, max_width: int) -> str:
+    """按终端显示宽度截断文本，超出部分用省略号结尾"""
+    if max_width <= 0:
+        return ""
+    if display_width(text) <= max_width:
+        return text
+    budget = max_width - 1 if max_width > 1 else max_width
+    out = []
+    used = 0
+    for ch in text:
+        if unicodedata.combining(ch):
+            out.append(ch)
+            continue
+        w = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if used + w > budget:
+            break
+        out.append(ch)
+        used += w
+    if max_width > 1:
+        out.append("…")
+    return "".join(out)
 
 
 def ralign(text: str, width: int = 10) -> str:

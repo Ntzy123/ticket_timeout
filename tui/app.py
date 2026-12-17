@@ -24,7 +24,7 @@ from lib import api as lib_api
 from lib.auto_assigner import auto_assign_single
 from lib.config_manager import cleanup_history
 from tui.common import (
-    format_remaining, get_remaining_style, truncate, now_str,
+    format_remaining, get_remaining_style, truncate_display, now_str,
     load_api_config, load_ignored_set, add_ignored,
 )
 from tui.detail_screen import DetailScreen
@@ -79,6 +79,13 @@ class TicketMonitorApp(App):
     """工单超时监控终端 - TUI 应用"""
 
     TITLE = "工单超时监控终端"
+
+    # 描述列最小/默认宽度（内容宽度，不含单元格 padding）
+    DESC_MIN_WIDTH = 12
+    DESC_DEFAULT_WIDTH = 32
+    # 占位行的固定 row key
+    OD_PLACEHOLDER_KEY = "__od_placeholder__"
+    PM_PLACEHOLDER_KEY = "__pm_placeholder__"
 
     CSS = """
     Screen {
@@ -190,8 +197,8 @@ class TicketMonitorApp(App):
         self._api_project_id: str = "52010017"
         self._api_source: str = "02"
         self._selected_ticket: dict | None = None
-        self._od_row_keys: list = []
-        self._pm_row_keys: list = []
+        self._od_row_map: dict[str, str] = {}
+        self._pm_row_map: dict[str, str] = {}
         self._ignored_set: set[str] = set()
         self._auto_assigned_od_ids: set[str] = set()      # 所有发起过指派的（用于去重）
         self._auto_assign_success_ids: set[str] = set()   # 仅指派成功的（用于首页过滤）
@@ -276,18 +283,21 @@ class TicketMonitorApp(App):
 
         od_table = self.query_one("#od-table")
         od_table.add_column("工单编号", key="id", width=16)
-        od_table.add_column("任务描述", key="desc")
+        od_table.add_column("任务描述", key="desc", width=self.DESC_DEFAULT_WIDTH)
         od_table.add_column("状态", key="status", width=8)
         od_table.add_column("剩余时间", key="time", width=10)
         od_table.cursor_type = "row"
 
         pm_table = self.query_one("#pm-table")
         pm_table.add_column("工单编号", key="id", width=16)
-        pm_table.add_column("任务描述", key="desc")
+        pm_table.add_column("任务描述", key="desc", width=self.DESC_DEFAULT_WIDTH)
         pm_table.add_column("处理人", key="handler", width=8)
         pm_table.add_column("状态", key="status", width=8)
         pm_table.add_column("剩余时间", key="time", width=10)
         pm_table.cursor_type = "row"
+
+        # 布局完成后按可用宽度调整描述列宽，并随终端尺寸变化自适应
+        self.call_after_refresh(self._sync_desc_widths)
 
         self._log(f"[dim]{now_str()}[/dim]")
         self._log("[cyan]程序启动中...[/cyan]")
@@ -309,6 +319,10 @@ class TicketMonitorApp(App):
 
         self.set_interval(1, self._flush_logs)
         self.set_interval(1, self._update_time_column)
+
+    def on_resize(self, event) -> None:
+        """终端尺寸变化后重新计算描述列宽"""
+        self.call_after_refresh(self._sync_desc_widths)
 
     def _startup_sequence(self):
         threading.Thread(target=self._pm_query_loop, daemon=True).start()
@@ -441,73 +455,255 @@ class TicketMonitorApp(App):
 
     # ── 界面刷新 ────────────────────────────────────────────
     def _refresh_tables(self):
+        """增量同步表格：只增删变化行、原地更新单元格，不重置光标与滚动位置"""
         with self._lock:
             od_data = self._latest_od_data
             pm_data = self._latest_pm_data
-
-        od_table = self.query_one("#od-table")
-        pm_table = self.query_one("#pm-table")
-
-        # 保存当前选中的工单号，刷新后恢复
-        od_selected = self._get_selected_workorder_no(od_table)
-        pm_selected = self._get_selected_workorder_no(pm_table)
-
-        # 只清除行，保留列定义（避免游标和焦点重置）
-        od_table.clear()
-        self._od_row_keys.clear()
-        if od_data is not None:
-            od_count = int(od_data.get("num", 0))
-            od_items = od_data.get("data", [])
-            if od_count > 0:
-                for item in od_items:
-                    if item["workorderNo"] in self._ignored_set or item["workorderNo"] in self._auto_assign_success_ids:
-                        continue
-                    remaining_text = format_remaining(item["deadline"])
-                    remaining_style = get_remaining_style(item["deadline"], "OD")
-                    row = od_table.add_row(
-                        item["workorderNo"],
-                        truncate(item.get("workorderDescription", ""), 60),
-                        item.get("workorderStatusName", ""),
-                        Text(remaining_text, style=remaining_style),
-                    )
-                    self._od_row_keys.append(row)
-                if not self._od_row_keys:
-                    od_table.add_row("", "暂无即将超时的临时性工单", "", "")
-            else:
-                od_table.add_row("", "暂无即将超时的临时性工单", "", "")
-        else:
-            od_table.add_row("", "等待首次查询...", "", "")
-        if od_selected:
-            self._restore_table_cursor(od_table, od_selected, self._od_row_keys)
-
-        pm_table.clear()
-        self._pm_row_keys.clear()
-        if pm_data is not None:
-            pm_count = int(pm_data.get("num", 0))
-            pm_items = pm_data.get("data", [])
-            if pm_count > 0:
-                for item in pm_items:
-                    if item["workorderNo"] in self._ignored_set:
-                        continue
-                    remaining_text = format_remaining(item["deadline"])
-                    remaining_style = get_remaining_style(item["deadline"], "PM")
-                    handler = item.get("acceptName") or "None"
-                    row = pm_table.add_row(
-                        item["workorderNo"],
-                        truncate(item.get("workorderDescription", ""), 60),
-                        handler,
-                        item.get("workorderStatusName", ""),
-                        Text(remaining_text, style=remaining_style),
-                    )
-                    self._pm_row_keys.append(row)
-            else:
-                pm_table.add_row("", "暂无即将超时的周期性工单", "", "", "")
-        else:
-            pm_table.add_row("", "等待首次查询...", "", "")
-        if pm_selected:
-            self._restore_table_cursor(pm_table, pm_selected, self._pm_row_keys)
-
+        self._sync_od_table(od_data)
+        self._sync_pm_table(pm_data)
         self._update_headers()
+
+    def _sync_od_table(self, od_data):
+        table = self.query_one("#od-table")
+        if od_data is None:
+            self._show_od_placeholder(table, "等待首次查询...")
+            return
+        if int(od_data.get("num", 0)) <= 0:
+            items = []
+        else:
+            items = [
+                item for item in od_data.get("data", [])
+                if item["workorderNo"] not in self._ignored_set
+                and item["workorderNo"] not in self._auto_assign_success_ids
+            ]
+        if not items:
+            self._show_od_placeholder(table, "暂无即将超时的临时性工单")
+            return
+
+        selected_wo = self._get_selected_workorder_no(table)
+        if self.OD_PLACEHOLDER_KEY in table.rows:
+            table.remove_row(self.OD_PLACEHOLDER_KEY)
+
+        desired = {item["workorderNo"] for item in items}
+        for wo in list(self._od_row_map):
+            if wo not in desired:
+                key = self._od_row_map.pop(wo)
+                try:
+                    table.remove_row(key)
+                except Exception:
+                    pass
+
+        desc_width = self._desc_column_width(table)
+        for item in items:
+            wo = item["workorderNo"]
+            desc = truncate_display(item.get("workorderDescription", ""), desc_width)
+            status = item.get("workorderStatusName", "")
+            remaining_text = format_remaining(item["deadline"])
+            remaining_style = get_remaining_style(item["deadline"], "OD")
+            key = self._od_row_map.get(wo)
+            if key is not None:
+                try:
+                    row = table.get_row(key)
+                    if str(row[1]) != desc:
+                        table.update_cell(key, "desc", desc)
+                    if str(row[2]) != status:
+                        table.update_cell(key, "status", status)
+                    table.update_cell(key, "time", Text(remaining_text, style=remaining_style))
+                except Exception:
+                    pass
+            else:
+                try:
+                    key = table.add_row(
+                        wo, desc, status,
+                        Text(remaining_text, style=remaining_style),
+                        key=wo,
+                    )
+                    self._od_row_map[wo] = key
+                except Exception:
+                    continue
+
+        self._keep_cursor_on(table, selected_wo, self._od_row_map)
+
+    def _sync_pm_table(self, pm_data):
+        table = self.query_one("#pm-table")
+        if pm_data is None:
+            self._show_pm_placeholder(table, "等待首次查询...")
+            return
+        if int(pm_data.get("num", 0)) <= 0:
+            items = []
+        else:
+            items = [
+                item for item in pm_data.get("data", [])
+                if item["workorderNo"] not in self._ignored_set
+            ]
+        if not items:
+            self._show_pm_placeholder(table, "暂无即将超时的周期性工单")
+            return
+
+        selected_wo = self._get_selected_workorder_no(table)
+        if self.PM_PLACEHOLDER_KEY in table.rows:
+            table.remove_row(self.PM_PLACEHOLDER_KEY)
+
+        desired = {item["workorderNo"] for item in items}
+        for wo in list(self._pm_row_map):
+            if wo not in desired:
+                key = self._pm_row_map.pop(wo)
+                try:
+                    table.remove_row(key)
+                except Exception:
+                    pass
+
+        desc_width = self._desc_column_width(table)
+        for item in items:
+            wo = item["workorderNo"]
+            desc = truncate_display(item.get("workorderDescription", ""), desc_width)
+            handler = item.get("acceptName") or "None"
+            status = item.get("workorderStatusName", "")
+            remaining_text = format_remaining(item["deadline"])
+            remaining_style = get_remaining_style(item["deadline"], "PM")
+            key = self._pm_row_map.get(wo)
+            if key is not None:
+                try:
+                    row = table.get_row(key)
+                    if str(row[1]) != desc:
+                        table.update_cell(key, "desc", desc)
+                    if str(row[2]) != handler:
+                        table.update_cell(key, "handler", handler)
+                    if str(row[3]) != status:
+                        table.update_cell(key, "status", status)
+                    table.update_cell(key, "time", Text(remaining_text, style=remaining_style))
+                except Exception:
+                    pass
+            else:
+                try:
+                    key = table.add_row(
+                        wo, desc, handler, status,
+                        Text(remaining_text, style=remaining_style),
+                        key=wo,
+                    )
+                    self._pm_row_map[wo] = key
+                except Exception:
+                    continue
+
+        self._keep_cursor_on(table, selected_wo, self._pm_row_map)
+
+    def _show_od_placeholder(self, table: DataTable, message: str) -> None:
+        for wo in list(self._od_row_map):
+            key = self._od_row_map.pop(wo)
+            try:
+                table.remove_row(key)
+            except Exception:
+                pass
+        if self.OD_PLACEHOLDER_KEY not in table.rows:
+            try:
+                table.add_row("", message, "", "", key=self.OD_PLACEHOLDER_KEY)
+            except Exception:
+                pass
+        else:
+            try:
+                row = table.get_row(self.OD_PLACEHOLDER_KEY)
+                if str(row[1]) != message:
+                    table.update_cell(self.OD_PLACEHOLDER_KEY, "desc", message)
+            except Exception:
+                pass
+
+    def _show_pm_placeholder(self, table: DataTable, message: str) -> None:
+        for wo in list(self._pm_row_map):
+            key = self._pm_row_map.pop(wo)
+            try:
+                table.remove_row(key)
+            except Exception:
+                pass
+        if self.PM_PLACEHOLDER_KEY not in table.rows:
+            try:
+                table.add_row("", message, "", "", "", key=self.PM_PLACEHOLDER_KEY)
+            except Exception:
+                pass
+        else:
+            try:
+                row = table.get_row(self.PM_PLACEHOLDER_KEY)
+                if str(row[1]) != message:
+                    table.update_cell(self.PM_PLACEHOLDER_KEY, "desc", message)
+            except Exception:
+                pass
+
+    def _keep_cursor_on(self, table: DataTable, wo: str | None, row_map: dict) -> None:
+        """行删除导致游标偏移时，把游标挪回原工单行（不改变滚动位置）"""
+        if not wo or wo not in row_map:
+            return
+        try:
+            coord = table.cursor_coordinate
+            row = table.get_row_at(coord[0])
+            if row and str(row[0]).strip() == wo:
+                return
+            target_key = row_map[wo]
+            for idx, key in enumerate(table.rows.keys()):
+                if str(key) == str(target_key):
+                    table.move_cursor(row=idx, column=coord.column, scroll=False)
+                    return
+        except Exception:
+            pass
+
+    # ── 描述列宽度自适应 ────────────────────────────────────
+    def _desc_column_width(self, table: DataTable) -> int:
+        try:
+            col = table.columns.get("desc")
+            if col is not None:
+                width = col.width if not col.auto_width else col.content_width
+                if width > 0:
+                    return width
+        except Exception:
+            pass
+        return self.DESC_DEFAULT_WIDTH
+
+    def _sync_desc_widths(self) -> None:
+        changed = False
+        for table_id in ("#od-table", "#pm-table"):
+            try:
+                table = self.query_one(table_id)
+            except Exception:
+                continue
+            try:
+                avail = table.size.width
+                if avail <= 0:
+                    continue
+                avail -= table.scrollbar_size_vertical + 1
+                padding = table.cell_padding * 2
+                fixed_render = 0
+                for key, col in table.columns.items():
+                    if key == "desc":
+                        continue
+                    fixed_render += (
+                        col.width if not col.auto_width else col.content_width
+                    ) + padding
+                width = max(self.DESC_MIN_WIDTH, avail - fixed_render - padding)
+                if self._apply_desc_width(table, width):
+                    changed = True
+            except Exception:
+                continue
+        if changed:
+            # 列宽变化后按新宽度重新截断已显示的描述（仍为增量更新，不动光标）
+            self._refresh_tables()
+
+    def _apply_desc_width(self, table: DataTable, width: int) -> bool:
+        try:
+            col = table.columns.get("desc")
+            if col is None:
+                return False
+            if not col.auto_width and col.width == width:
+                return False
+            col.auto_width = False
+            col.width = width
+            # 触发 DataTable 重新计算虚拟尺寸，不重建行、不重置光标和滚动
+            table._require_update_dimensions = True
+            try:
+                table.check_idle()
+            except Exception:
+                pass
+            table.refresh(layout=True)
+            return True
+        except Exception:
+            return False
 
     def _update_time_column(self):
         try:
@@ -516,28 +712,34 @@ class TicketMonitorApp(App):
                 pm_data = self._latest_pm_data
             od_table = self.query_one("#od-table")
             if od_data and int(od_data.get("num", 0)) > 0:
-                items = [i for i in od_data.get("data", [])
-                         if i["workorderNo"] not in self._ignored_set
-                         and i["workorderNo"] not in self._auto_assign_success_ids]
-                for i, item in enumerate(items):
-                    if i < len(self._od_row_keys):
-                        remaining_text = format_remaining(item["deadline"])
-                        remaining_style = get_remaining_style(item["deadline"], "OD")
-                        od_table.update_cell(
-                            self._od_row_keys[i], "time",
-                            Text(remaining_text, style=remaining_style),
-                        )
+                for item in od_data.get("data", []):
+                    wo = item["workorderNo"]
+                    if wo in self._ignored_set or wo in self._auto_assign_success_ids:
+                        continue
+                    key = self._od_row_map.get(wo)
+                    if key is None:
+                        continue
+                    remaining_text = format_remaining(item["deadline"])
+                    remaining_style = get_remaining_style(item["deadline"], "OD")
+                    try:
+                        od_table.update_cell(key, "time", Text(remaining_text, style=remaining_style))
+                    except Exception:
+                        pass
             pm_table = self.query_one("#pm-table")
             if pm_data and int(pm_data.get("num", 0)) > 0:
-                items = [i for i in pm_data.get("data", []) if i["workorderNo"] not in self._ignored_set]
-                for i, item in enumerate(items):
-                    if i < len(self._pm_row_keys):
-                        remaining_text = format_remaining(item["deadline"])
-                        remaining_style = get_remaining_style(item["deadline"], "PM")
-                        pm_table.update_cell(
-                            self._pm_row_keys[i], "time",
-                            Text(remaining_text, style=remaining_style),
-                        )
+                for item in pm_data.get("data", []):
+                    wo = item["workorderNo"]
+                    if wo in self._ignored_set:
+                        continue
+                    key = self._pm_row_map.get(wo)
+                    if key is None:
+                        continue
+                    remaining_text = format_remaining(item["deadline"])
+                    remaining_style = get_remaining_style(item["deadline"], "PM")
+                    try:
+                        pm_table.update_cell(key, "time", Text(remaining_text, style=remaining_style))
+                    except Exception:
+                        pass
             self._update_headers()
         except Exception:
             pass
@@ -685,17 +887,6 @@ class TicketMonitorApp(App):
         except Exception:
             pass
         return None
-
-    def _restore_table_cursor(self, table: DataTable, wo_no: str, row_keys: list) -> None:
-        """根据工单号恢复表格选中行"""
-        for i, key in enumerate(row_keys):
-            try:
-                row = table.get_row(key)
-                if row and str(row[0]).strip() == wo_no:
-                    table.move_cursor(row=i, column=0)
-                    break
-            except Exception:
-                continue
 
     # ── 动作 ────────────────────────────────────────────────
     def action_force_refresh(self):
